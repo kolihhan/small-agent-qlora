@@ -6,6 +6,7 @@ from typing import Protocol
 
 from .types import AgentResult, AssistantTurn, ModelCapacityError, ModelRuntimeError, RunMetrics, TraceEvent
 from ..tools.base import Tool, ToolResult
+from .harness import CompactContext, HARNESS_MODES, MINIMAL_PROMPT, model_tools
 
 
 class Model(Protocol):
@@ -36,7 +37,10 @@ def _looks_like_textual_tool_call(content: str) -> bool:
 
 
 class AgentRuntime:
-    def __init__(self, model: Model, tools: list[Tool], max_steps: int = 12):
+    def __init__(self, model: Model, tools: list[Tool], max_steps: int = 12, *, harness: str = "baseline"):
+        if harness not in HARNESS_MODES:
+            raise ValueError(f"unknown harness: {harness}")
+        self.harness = harness
         self.model = model
         self.tools = {tool.name: tool for tool in tools}
         self.max_steps = max_steps
@@ -45,14 +49,17 @@ class AgentRuntime:
         workspace = Path(workspace)
         workspace.mkdir(parents=True, exist_ok=True)
         messages: list[dict] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": MINIMAL_PROMPT if self.harness in ("minimal", "minimal-gateway", "minimal-gateway-memory") else SYSTEM_PROMPT},
             {"role": "user", "content": question},
         ]
         trace: list[TraceEvent] = []
         metrics = RunMetrics()
         seen: dict[str, ToolResult] = {}
         retry_counts: dict[str, int] = {}
-        tool_definitions = [tool.definition() for tool in self.tools.values()]
+        compact = CompactContext() if self.harness == "minimal-gateway-memory" else None
+        underlying_tools = {**self.tools, compact.name: compact} if compact else self.tools
+        active_tools = model_tools(underlying_tools, self.harness)
+        tool_definitions = [tool.definition() for tool in active_tools.values()]
 
         for step in range(1, self.max_steps + 1):
             metrics.steps = step
@@ -102,6 +109,7 @@ class AgentRuntime:
             }
             if turn.reasoning_content:
                 assistant_message["reasoning_content"] = turn.reasoning_content
+            turn_start = len(messages)
             messages.append(assistant_message)
 
             for call in turn.tool_calls:
@@ -124,7 +132,7 @@ class AgentRuntime:
                         retry_counts[key] = retry_counts.get(key, 0) + 1
                         metrics.tool_retries += 1
 
-                    tool = self.tools.get(call.name)
+                    tool = active_tools.get(call.name)
                     if tool is None:
                         metrics.invalid_tool_calls += 1
                         result = ToolResult(False, f"Unknown tool: {call.name}", "UNKNOWN_TOOL")
@@ -154,5 +162,11 @@ class AgentRuntime:
                     "content": obs,
                 }))
                 messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": obs})
+
+            if compact and compact.requested:
+                removed = turn_start - 2
+                del messages[2:turn_start]
+                compact.requested = False
+                trace.append(TraceEvent("context_compaction", step, {"removed_messages": removed}))
 
         return AgentResult("", False, "max_steps", trace, metrics)

@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 from .agent.loop import AgentRuntime, MAX_TOOL_OBSERVATION_CHARS
+from .agent.harness import HARNESS_MODES
 from .benchmark.gaia100 import GAIA_REVISION, LOCAL_PROTOCOL_SEED, load_validation
 from .benchmark.runner import run_gaia100
 from .benchmark.compare import compare_runs
@@ -64,7 +65,7 @@ def make_runtime(args) -> AgentRuntime:
             max_new_tokens=args.max_new_tokens,
             enable_thinking=args.thinking,
         )
-    return AgentRuntime(model, default_tools(), max_steps=args.max_steps)
+    return AgentRuntime(model, default_tools(), max_steps=args.max_steps, harness=getattr(args, "harness", "baseline"))
 
 
 def print_trace(result) -> None:
@@ -93,6 +94,7 @@ def _single_run_config(args, runtime: AgentRuntime) -> dict:
         "thinking": args.thinking,
         "tool_observation_max_chars": MAX_TOOL_OBSERVATION_CHARS,
         "tool_names": list(runtime.tools),
+        **({"harness": args.harness} if getattr(args, "harness", "baseline") != "baseline" else {}),
     }
 
 
@@ -162,6 +164,7 @@ def gaia_command(args) -> int:
         "partition": args.partition,
         "cache_implementation": args.cache_implementation if args.backend == "transformers" else None,
         "tool_names": tool_preflight["tool_names"],
+        **({"harness": args.harness} if getattr(args, "harness", "baseline") != "baseline" else {}),
     }
     manifest = args.manifest or str(Path(args.work_root) / "manifest.json")
     summary = run_gaia100(
@@ -180,6 +183,8 @@ def gaia_command(args) -> int:
 
 
 def collect_command(args) -> int:
+    if getattr(args, "harness", "baseline") != "baseline":
+        raise ValueError("experimental harnesses are inference-only; training contract is unchanged")
     runtime = make_runtime(args)
     summary = collect_verified_trajectories(
         args.tasks,
@@ -259,6 +264,7 @@ def compare_command(args) -> int:
 
 
 def add_runtime_args(p):
+    p.add_argument("--harness", choices=HARNESS_MODES, default="baseline")
     p.add_argument("--backend", choices=["ollama", "transformers", "openai_compat"], default="ollama")
     p.add_argument("--model", default="qwen3.5:4b", help="Ollama/OpenAI-compatible model name")
     p.add_argument("--ollama-url", default="http://localhost:11434")
