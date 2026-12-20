@@ -49,14 +49,14 @@ class AgentRuntime:
         workspace = Path(workspace)
         workspace.mkdir(parents=True, exist_ok=True)
         messages: list[dict] = [
-            {"role": "system", "content": MINIMAL_PROMPT if self.harness in ("minimal", "minimal-gateway", "minimal-gateway-memory") else SYSTEM_PROMPT},
+            {"role": "system", "content": MINIMAL_PROMPT if self.harness == "freehand" else SYSTEM_PROMPT},
             {"role": "user", "content": question},
         ]
         trace: list[TraceEvent] = []
         metrics = RunMetrics()
         seen: dict[str, ToolResult] = {}
         retry_counts: dict[str, int] = {}
-        compact = CompactContext() if self.harness == "minimal-gateway-memory" else None
+        compact = CompactContext() if self.harness == "freehand" else None
         underlying_tools = {**self.tools, compact.name: compact} if compact else self.tools
         active_tools = model_tools(underlying_tools, self.harness)
         tool_definitions = [tool.definition() for tool in active_tools.values()]

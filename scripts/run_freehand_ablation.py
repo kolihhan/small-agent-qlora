@@ -38,18 +38,7 @@ def summarize(records: list[dict]) -> dict:
             "rescues": sum(not baseline[k]["correct"] and bucket[k]["correct"] for k in ids),
             "regressions": sum(baseline[k]["correct"] and not bucket[k]["correct"] for k in ids),
         }
-    def contrast(before, after):
-        return {
-            "rescues": sum(not by_mode[before][k]["correct"] and by_mode[after][k]["correct"] for k in ids),
-            "regressions": sum(by_mode[before][k]["correct"] and not by_mode[after][k]["correct"] for k in ids),
-        }
-    return {"arms": result, "contrasts": {
-        "prompt_with_native_tools": contrast("baseline", "minimal"),
-        "gateway_with_original_prompt": contrast("baseline", "gateway"),
-        "prompt_with_gateway": contrast("gateway", "minimal-gateway"),
-        "gateway_with_minimal_prompt": contrast("minimal", "minimal-gateway"),
-        "memory_with_minimal_gateway": contrast("minimal-gateway", "minimal-gateway-memory"),
-    }}
+    return {"arms": result, "paired_delta_correct": result["freehand"]["correct"] - result["baseline"]["correct"]}
 
 
 def main():

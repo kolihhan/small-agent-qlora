@@ -1,9 +1,12 @@
-name: FreeHand-inspired harness pilot
+name: Baseline vs FreeHand pilot
 on:
   workflow_dispatch:
   push:
     branches: [experiment/freehand-ablation]
     paths: ['.github/workflows/freehand-ablation.yml']
+concurrency:
+  group: freehand-pilot-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
   actions: read
@@ -31,13 +34,13 @@ jobs:
       - name: Verify pinned inference assets
         run: |
           set -euo pipefail
-          curl -fL --retry 3 'https://huggingface.co/twoody/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf?download=true' -o model.gguf
+          curl -fL --http1.1 --retry 5 --retry-all-errors --retry-delay 3 'https://huggingface.co/twoody/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf?download=true' -o model.gguf
           echo "$MODEL_SHA  model.gguf" | sha256sum -c -
-          curl -fL --retry 3 https://github.com/ggml-org/llama.cpp/releases/download/b11541/llama-b11541-bin-ubuntu-x64.tar.gz -o llama.tar.gz
+          curl -fL --http1.1 --retry 5 --retry-all-errors --retry-delay 3 https://github.com/ggml-org/llama.cpp/releases/download/b11541/llama-b11541-bin-ubuntu-x64.tar.gz -o llama.tar.gz
           echo "$LLAMA_SHA  llama.tar.gz" | sha256sum -c -
           mkdir llama
           tar -xzf llama.tar.gz -C llama
-      - name: Run five paired arms
+      - name: Run two paired arms
         run: |
           set -euo pipefail
           mkdir -p pilot

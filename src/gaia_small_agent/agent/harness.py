@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ..tools.base import Tool, ToolResult
 
-HARNESS_MODES = ("baseline", "minimal", "gateway", "minimal-gateway", "minimal-gateway-memory")
+HARNESS_MODES = ("baseline", "freehand")
 MINIMAL_PROMPT = "You are an assistant. The runtime provides tools and returns their observations. You may use them or respond directly to the user."
 
 
@@ -64,6 +64,6 @@ class CompactContext(Tool):
 def model_tools(tools: dict[str, Tool], harness: str) -> dict[str, Tool]:
     if harness not in HARNESS_MODES:
         raise ValueError(f"unknown harness: {harness}")
-    if harness in ("gateway", "minimal-gateway", "minimal-gateway-memory"):
+    if harness == "freehand":
         return {"command": CommandGateway(tools)}
     return tools
