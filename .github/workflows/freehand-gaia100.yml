@@ -1,0 +1,89 @@
+name: Baseline vs FreeHand GAIA100
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/freehand-ablation]
+    paths: ['.github/workflows/freehand-gaia100.yml']
+concurrency:
+  group: freehand-gaia100-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  actions: read
+env:
+  MODEL_SHA: 8c4cc24f54473f3d4e080d4ec7fd2a40d0bbec0f94f3c807cd62694905357d54
+  LLAMA_SHA: 36ca310be4405acb7ba59b32dbdce32bb9cd7b1ef95358997b7eaed2c6f0188b
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -e '.[dev,files,search,eval]'
+      - name: Runtime contract
+        run: python -m pytest -q tests/test_freehand_harness.py
+      - name: Verify pinned inference assets
+        run: |
+          set -euo pipefail
+          curl -fL --http1.1 --retry 5 --retry-all-errors --retry-delay 3 'https://huggingface.co/twoody/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf?download=true' -o model.gguf
+          echo "$MODEL_SHA  model.gguf" | sha256sum -c -
+          curl -fL --http1.1 --retry 5 --retry-all-errors --retry-delay 3 https://github.com/ggml-org/llama.cpp/releases/download/b11541/llama-b11541-bin-ubuntu-x64.tar.gz -o llama.tar.gz
+          echo "$LLAMA_SHA  llama.tar.gz" | sha256sum -c -
+          mkdir llama
+          tar -xzf llama.tar.gz -C llama
+      - name: Run two matched GAIA100 arms
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p private-eval public-evidence
+          test -n "$HF_TOKEN"
+          server=$(find "$PWD/llama" -type f -name llama-server -perm -111 | head -1)
+          test -n "$server"
+          "$server" -m model.gguf --alias qwen3.5-9b --host 127.0.0.1 --port 8080 --ctx-size 16384 --threads 4 --parallel 1 --jinja --reasoning-budget 0 --temperature 0 > private-eval/llama-server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..180}; do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8080/health >/dev/null
+          shard='${{ matrix.shard }}'
+          if (( shard % 2 == 0 )); then arms=(baseline freehand); else arms=(freehand baseline); fi
+          for arm in "${arms[@]}"; do
+            python scripts/run_gaia_eval_shard.py --backend openai_compat --model qwen3.5-9b --hf-token "$HF_TOKEN" --shard-index "$shard" --shard-count 20 --harness "$arm" --work-root "private-eval/$arm" --output "private-eval/$arm/shard.json"
+          done
+          python scripts/summarize_freehand_gaia.py export --root private-eval --shard "$shard" --count 20 --weights-sha "$MODEL_SHA" --output public-evidence/report.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freehand-gaia100-shard-${{ matrix.shard }}
+          path: public-evidence/report.json
+          if-no-files-found: error
+  summarize:
+    needs: paired
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -e .
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: freehand-gaia100-shard-*
+          path: paired-evidence
+      - name: Strict paired aggregate
+        run: python scripts/summarize_freehand_gaia.py aggregate --root paired-evidence --output summary.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freehand-gaia100-summary
+          path: summary.json

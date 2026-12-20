@@ -29,17 +29,24 @@ class _FixtureSearchTool(SearchTool):
 
 
 def _used_tools(result) -> set[str]:
-    return {
-        str(event.data.get("name"))
-        for event in result.trace
-        if event.kind == "tool_call" and event.data.get("name")
-    }
+    used = set()
+    for event in result.trace:
+        if event.kind != "tool_call":
+            continue
+        name = event.data.get("name")
+        if name == "command":
+            name = event.data.get("arguments", {}).get("operation")
+        if isinstance(name, str):
+            used.add(name)
+    return used
 
 
 def evaluate_policy_tasks(
     tasks_path: str | Path,
     runtime_factory: Callable[[], object],
     work_root: str | Path,
+    *,
+    deterministic_search: bool = False,
 ) -> dict:
     """Evaluate a runtime on deterministic non-GAIA tool-policy tasks."""
     tasks_path = Path(tasks_path)
@@ -56,6 +63,7 @@ def evaluate_policy_tasks(
 
     total = correct = completed = required_ok_count = 0
     tool_calls = tool_errors = duplicate_calls_blocked = 0
+    context_compactions = removed_context_messages = 0
     stop_reasons: Counter[str] = Counter()
     by_capability: dict[str, dict[str, int]] = {}
 
@@ -79,7 +87,7 @@ def evaluate_policy_tasks(
         fixtures = task.get("search_fixtures") or {}
         original_search = None
         replaced_search = False
-        if fixtures:
+        if fixtures or deterministic_search:
             tools = getattr(runtime, "tools", None)
             if not isinstance(tools, dict):
                 raise ValueError("runtime must expose a mutable tools mapping for search fixtures")
@@ -108,6 +116,10 @@ def evaluate_policy_tasks(
         tool_errors += int(result.metrics.tool_errors)
         duplicate_calls_blocked += int(result.metrics.duplicate_calls_blocked)
         stop_reasons[str(result.stop_reason)] += 1
+        for event in result.trace:
+            if event.kind == "context_compaction":
+                context_compactions += 1
+                removed_context_messages += event.data["removed_messages"]
 
         bucket = by_capability.setdefault(
             capability,
@@ -129,6 +141,7 @@ def evaluate_policy_tasks(
         "tool_errors": tool_errors,
         "duplicate_calls_blocked": duplicate_calls_blocked,
         "stop_reasons": dict(stop_reasons),
+        **({"context_compactions": context_compactions, "removed_context_messages": removed_context_messages} if deterministic_search else {}),
         "by_capability": by_capability,
     }
 

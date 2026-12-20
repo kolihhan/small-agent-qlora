@@ -1,0 +1,103 @@
+name: Baseline vs FreeHand pilot
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/freehand-ablation]
+    paths: ['.github/workflows/freehand-ablation.yml']
+concurrency:
+  group: freehand-pilot-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  actions: read
+env:
+  MODEL_SHA: 8c4cc24f54473f3d4e080d4ec7fd2a40d0bbec0f94f3c807cd62694905357d54
+  LLAMA_SHA: 36ca310be4405acb7ba59b32dbdce32bb9cd7b1ef95358997b7eaed2c6f0188b
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -e '.[dev,files,search]'
+      - name: Runtime contract
+        run: python -m pytest -q tests/test_freehand_harness.py
+      - name: Verify pinned inference assets
+        run: |
+          set -euo pipefail
+          curl -fL --http1.1 --retry 5 --retry-all-errors --retry-delay 3 'https://huggingface.co/twoody/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf?download=true' -o model.gguf
+          echo "$MODEL_SHA  model.gguf" | sha256sum -c -
+          curl -fL --http1.1 --retry 5 --retry-all-errors --retry-delay 3 https://github.com/ggml-org/llama.cpp/releases/download/b11541/llama-b11541-bin-ubuntu-x64.tar.gz -o llama.tar.gz
+          echo "$LLAMA_SHA  llama.tar.gz" | sha256sum -c -
+          mkdir llama
+          tar -xzf llama.tar.gz -C llama
+      - name: Run two paired arms
+        run: |
+          set -euo pipefail
+          mkdir -p pilot
+          server=$(find "$PWD/llama" -type f -name llama-server -perm -111 | head -1)
+          test -n "$server"
+          "$server" -m model.gguf --alias qwen3.5-9b --host 127.0.0.1 --port 8080 --ctx-size 16384 --threads 4 --parallel 1 --jinja --reasoning-budget 0 --temperature 0 > pilot/llama-server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..180}; do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8080/health >/dev/null
+          python scripts/run_freehand_ablation.py --output pilot --shard '${{ matrix.shard }}' --weights-sha "$MODEL_SHA"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: freehand-pilot-${{ matrix.shard }}
+          path: |
+            pilot/report.json
+            pilot/partial.json
+            pilot/llama-server.log
+          if-no-files-found: warn
+  summarize:
+    needs: paired
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -e .
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: freehand-pilot-*
+          path: evidence-pilot
+      - name: Strict paired aggregate
+        run: |
+          PYTHONPATH=scripts python - <<'PY'
+          import json
+          from pathlib import Path
+          from run_freehand_ablation import summarize
+          paths = sorted(Path('evidence-pilot').rglob('report.json'))
+          assert len(paths) == 4, paths
+          reports = [json.loads(p.read_text()) for p in paths]
+          assert {r['shard'] for r in reports} == set(range(4))
+          for key in ('weights_sha', 'adapter_sha', 'cohort_sha', 'cohort_size', 'test_file_sha'):
+              assert len({r[key] for r in reports}) == 1, key
+          assert reports[0]['adapter_sha'] is None
+          records = [row for r in reports for row in r['records']]
+          assert len({r['task_id'] for r in records}) == reports[0]['cohort_size'] == 8
+          summary = summarize(records)
+          payload = {'protocol': {k: reports[0][k] for k in ('weights_sha','adapter_sha','cohort_sha','cohort_size','test_file_sha')}, **summary}
+          Path('summary.json').write_text(json.dumps(payload, indent=2))
+          print(json.dumps(payload, indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freehand-pilot-summary
+          path: summary.json

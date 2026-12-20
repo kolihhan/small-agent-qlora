@@ -1,0 +1,172 @@
+name: v8 Step70 Baseline vs FreeHand GAIA100
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/freehand-ablation]
+    paths: ['.github/workflows/freehand-v8-gaia100.yml']
+concurrency:
+  group: freehand-v8-gaia100-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  actions: read
+env:
+  MODEL_SHA: 8c4cc24f54473f3d4e080d4ec7fd2a40d0bbec0f94f3c807cd62694905357d54
+  LLAMA_SHA: 36ca310be4405acb7ba59b32dbdce32bb9cd7b1ef95358997b7eaed2c6f0188b
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 44861054303
+          name: qlora-v8-stage70-full-state-if-trained
+          path: original
+      - name: Recover and verify original Step70 PEFT
+        run: |
+          set -euo pipefail
+          mkdir -p converted/peft
+          python - <<'PYVERIFY'
+          import hashlib, json, pathlib, zipfile
+          root = pathlib.Path("original")
+          archive, = root.rglob("qlora-v8-stage70-checkpoint.zip")
+          with zipfile.ZipFile(archive) as z:
+              for name in ("adapter_config.json", "adapter_model.safetensors"):
+                  (pathlib.Path("converted/peft") / name).write_bytes(z.read("checkpoint-70/" + name))
+              proofs = [n for n in z.namelist() if n.endswith("/stage70-verified-report.json") or n == "stage70-verified-report.json"]
+              proof = json.loads(z.read(proofs[0])) if len(proofs) == 1 else None
+          if proof is None:
+              proofs = list(root.rglob("stage70-verified-report.json"))
+              proof = json.loads(proofs[0].read_text()) if len(proofs) == 1 else None
+          if proof is not None:
+              assert proof["protocol"] == "qwen9b-v8-continued-step35-to70-original100-scheduler-v1"
+              assert proof["trained_step_end"] == 70
+              assert proof["gaia_evaluated"] is False
+          else:
+              print("No standalone proof in archive; original training receipt and exact tensor SHA256 are the provenance gate")
+          config = json.loads(pathlib.Path("converted/peft/adapter_config.json").read_text())
+          assert config["base_model_name_or_path"] == "Qwen/Qwen3.5-9B"
+          assert config["peft_type"] == "LORA"
+          digest = hashlib.sha256(pathlib.Path("converted/peft/adapter_model.safetensors").read_bytes()).hexdigest()
+          assert digest == "214ca477a95c8dd9c4395d1093ada147eb7fed62d33b3781f846d28d54f4c8c8"
+          pathlib.Path("converted/provenance.json").write_text(json.dumps({"source_run":44861054303,"source_artifact":14693522324,"step":70,"checkpoint_report_found":proof is not None,"source_archive_sha256":"a3feef0ee77c9dfa071ee670ddc1c455d668cc873516dbfa8aaa626988adfcce","peft_sha256":digest,"config_sha256":hashlib.sha256(pathlib.Path("converted/peft/adapter_config.json").read_bytes()).hexdigest(),"converter_commit":"b016f461be57949f4d0749ec04caaee1c16c5b60","base_model":"Qwen/Qwen3.5-9B"}, indent=2))
+          print("Verified original Step70 PEFT:", digest)
+          PYVERIFY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recovered-v8-stage70-peft
+          path: |
+            converted/peft
+            converted/provenance.json
+          retention-days: 90
+          if-no-files-found: error
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Reconvert verified original adapter
+        run: |
+          set -euo pipefail
+          git clone https://github.com/ggml-org/llama.cpp.git converter
+          cd converter
+          git checkout b016f461be57949f4d0749ec04caaee1c16c5b60
+          pip install -r requirements/requirements-convert_lora_to_gguf.txt
+          pip install 'transformers>=5.15,<6'
+          python convert_lora_to_gguf.py --base-model-id Qwen/Qwen3.5-9B --outfile ../converted/v8-stage70-adapter-f16.gguf --outtype f16 ../converted/peft
+          cd ../converted
+          sha256sum v8-stage70-adapter-f16.gguf > adapter.sha256
+          cat adapter.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recovered-v8-stage70-gguf
+          path: |
+            converted/v8-stage70-adapter-f16.gguf
+            converted/adapter.sha256
+            converted/provenance.json
+          retention-days: 90
+          if-no-files-found: error
+  paired:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -e '.[dev,files,search,eval]'
+      - name: Runtime contract
+        run: python -m pytest -q tests/test_freehand_harness.py tests/test_freehand_gaia_summary.py
+      - name: Verify pinned inference assets
+        run: |
+          set -euo pipefail
+          curl -fL --http1.1 --retry 5 --retry-all-errors --retry-delay 3 'https://huggingface.co/twoody/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf?download=true' -o model.gguf
+          echo "$MODEL_SHA  model.gguf" | sha256sum -c -
+          curl -fL --http1.1 --retry 5 --retry-all-errors --retry-delay 3 https://github.com/ggml-org/llama.cpp/releases/download/b11541/llama-b11541-bin-ubuntu-x64.tar.gz -o llama.tar.gz
+          echo "$LLAMA_SHA  llama.tar.gz" | sha256sum -c -
+          mkdir llama
+          tar -xzf llama.tar.gz -C llama
+      - uses: actions/download-artifact@v4
+        with:
+          name: recovered-v8-stage70-gguf
+          path: recovered
+      - name: Run two matched GAIA100 arms
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p private-eval public-evidence
+          test -n "$HF_TOKEN"
+          (cd recovered && sha256sum -c adapter.sha256)
+          adapter_sha=$(cut -d ' ' -f 1 recovered/adapter.sha256)
+          echo "Verified adapter SHA256: $adapter_sha"
+          server=$(find "$PWD/llama" -type f -name llama-server -perm -111 | head -1)
+          test -n "$server"
+          "$server" -m model.gguf --lora recovered/v8-stage70-adapter-f16.gguf --alias qwen3.5-9b --host 127.0.0.1 --port 8080 --ctx-size 16384 --threads 4 --parallel 1 --jinja --reasoning-budget 0 --temperature 0 > private-eval/llama-server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..180}; do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8080/health >/dev/null
+          shard='${{ matrix.shard }}'
+          if (( shard % 2 == 0 )); then arms=(baseline freehand); else arms=(freehand baseline); fi
+          for arm in "${arms[@]}"; do
+            echo "Shard $shard arm $arm: starting"
+            python scripts/run_gaia_eval_shard.py --trace-timing --adapter-sha "$adapter_sha" --backend openai_compat --model qwen3.5-9b --hf-token "$HF_TOKEN" --shard-index "$shard" --shard-count 20 --harness "$arm" --work-root "private-eval/$arm" --output "private-eval/$arm/shard.json"
+          done
+          python scripts/summarize_freehand_gaia.py export --root private-eval --shard "$shard" --count 20 --weights-sha "$MODEL_SHA" --output public-evidence/report.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freehand-v8-gaia100-shard-${{ matrix.shard }}
+          path: public-evidence/report.json
+          retention-days: 90
+          if-no-files-found: error
+  summarize:
+    needs: paired
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -e .
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: freehand-v8-gaia100-shard-*
+          path: paired-evidence
+      - name: Strict paired aggregate
+        run: python scripts/summarize_freehand_gaia.py aggregate --root paired-evidence --output summary.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freehand-v8-gaia100-summary
+          path: summary.json
+          retention-days: 90
