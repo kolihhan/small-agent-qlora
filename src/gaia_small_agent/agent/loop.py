@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Protocol
 
@@ -37,10 +38,11 @@ def _looks_like_textual_tool_call(content: str) -> bool:
 
 
 class AgentRuntime:
-    def __init__(self, model: Model, tools: list[Tool], max_steps: int = 12, *, harness: str = "baseline"):
+    def __init__(self, model: Model, tools: list[Tool], max_steps: int = 12, *, harness: str = "baseline", trace_timing: bool = False):
         if harness not in HARNESS_MODES:
             raise ValueError(f"unknown harness: {harness}")
         self.harness = harness
+        self.trace_timing = trace_timing
         self.model = model
         self.tools = {tool.name: tool for tool in tools}
         self.max_steps = max_steps
@@ -64,6 +66,9 @@ class AgentRuntime:
         for step in range(1, self.max_steps + 1):
             metrics.steps = step
             final_only = step == self.max_steps
+            started = time.perf_counter()
+            if self.trace_timing:
+                trace.append(TraceEvent("model_start", step, {"final_only": final_only}))
             try:
                 if final_only:
                     complete_final = getattr(self.model, "complete_final", None)
@@ -74,12 +79,18 @@ class AgentRuntime:
                 else:
                     turn = self.model.complete(messages, tool_definitions)
             except ModelCapacityError:
+                if self.trace_timing:
+                    trace.append(TraceEvent("model_end", step, {"duration_ms": round((time.perf_counter() - started) * 1000), "status": "capacity"}))
                 trace.append(TraceEvent("model_capacity", step, {}))
                 return AgentResult("", False, "model_capacity", trace, metrics)
             except ModelRuntimeError as exc:
+                if self.trace_timing:
+                    trace.append(TraceEvent("model_end", step, {"duration_ms": round((time.perf_counter() - started) * 1000), "status": "error"}))
                 trace.append(TraceEvent("model_error", step, {"stop_reason": exc.stop_reason, "message": exc.message}))
                 return AgentResult("", False, exc.stop_reason, trace, metrics)
 
+            if self.trace_timing:
+                trace.append(TraceEvent("model_end", step, {"duration_ms": round((time.perf_counter() - started) * 1000), "status": "ok", "tool_calls": len(turn.tool_calls)}))
             if not turn.tool_calls:
                 answer = (turn.content or "").strip()
                 if not answer:
@@ -113,6 +124,7 @@ class AgentRuntime:
             messages.append(assistant_message)
 
             for call in turn.tool_calls:
+                tool_started = time.perf_counter()
                 metrics.tool_calls += 1
                 trace.append(TraceEvent("tool_call", step, {"id": call.id, "name": call.name, "arguments": call.arguments}))
                 key = json.dumps([call.name, call.arguments], sort_keys=True, ensure_ascii=False, default=str)
@@ -160,6 +172,7 @@ class AgentRuntime:
                     "error_code": result.error_code,
                     "metadata": delivered_metadata,
                     "content": obs,
+                    **({"duration_ms": round((time.perf_counter() - tool_started) * 1000)} if self.trace_timing else {}),
                 }))
                 messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": obs})
 

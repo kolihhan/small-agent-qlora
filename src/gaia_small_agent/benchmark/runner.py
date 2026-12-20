@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import shutil
@@ -230,6 +231,8 @@ def run_gaia100(dataset, runtime_factory: Callable[[], AgentRuntime], work_root:
         )
         if runtime is None:
             runtime = runtime_factory()
+        if run_config and run_config.get("trace_timing"):
+            print(json.dumps({"event": "task_start", "index": index, "task_hash": hashlib.sha256(task_id.encode()).hexdigest(), "level": int(row["Level"])}), flush=True)
         started = time.perf_counter()
         result = runtime.run(question, task_dir)
         latency_ms = (time.perf_counter() - started) * 1000
@@ -257,6 +260,9 @@ def run_gaia100(dataset, runtime_factory: Callable[[], AgentRuntime], work_root:
             "failure_signals": failure_signals,
             "trace": [e.to_dict() for e in result.trace],
         }
+        if run_config and run_config.get("trace_timing"):
+            print(json.dumps({"event": "task_end", "index": index, "task_hash": hashlib.sha256(task_id.encode()).hexdigest(),
+                              **{k: record[k] for k in ("correct", "completed", "stop_reason", "steps", "tool_calls", "duplicate_calls_blocked", "latency_ms")}}), flush=True)
         results_by_id[task_id] = record
         with results_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")

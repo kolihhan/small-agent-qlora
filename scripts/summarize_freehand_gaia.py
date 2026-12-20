@@ -17,6 +17,49 @@ def read_json(path):
     return json.loads(path.read_text(encoding='utf-8'))
 
 
+OPERATIONS = frozenset(("search", "read", "inspect", "python", "compact_context"))
+ERROR_CODES = frozenset(("BAD_ARGUMENTS", "CONTENT_TOO_LARGE", "FETCH_ERROR", "HTTP_ERROR",
+    "MISSING_DEPENDENCY", "NOT_FOUND", "PATH_OUTSIDE_WORKSPACE", "PRIVATE_URL_BLOCKED",
+    "PYTHON_ERROR", "READ_ERROR", "SEARCH_ERROR", "SEARCH_TIMEOUT", "TIMEOUT",
+    "TOOL_MISSING", "UNEXPECTED_OUTPUT", "UNSAFE_PYTHON", "UNSUPPORTED_BINARY",
+    "DUPLICATE_CALL", "UNKNOWN_TOOL", "TOOL_EXCEPTION"))
+TERMINALS = frozenset(("model_capacity", "model_error", "empty_final", "invalid_final", "final", "max_steps"))
+
+
+def safe_events(trace):
+    """Allowlisted, ordered telemetry. No tool arguments, content, raw IDs or answers."""
+    events, references = [], {}
+    call_index = 0
+    for seq, event in enumerate(trace, 1):
+        kind, data = event["kind"], event["data"]
+        out = {"seq": seq, "step": event["step"], "kind": kind}
+        if kind == "model_start":
+            out["final_only"] = bool(data["final_only"])
+        elif kind == "model_end":
+            out.update(duration_ms=int(data["duration_ms"]),
+                       status=data["status"] if data["status"] in ("ok", "capacity", "error") else "other")
+            if "tool_calls" in data:
+                out["tool_calls"] = int(data["tool_calls"])
+        elif kind == "tool_call":
+            call_index += 1
+            name, args = data["name"], data["arguments"]
+            op = args.get("operation") if name == "command" and isinstance(args, dict) else name
+            key = json.dumps([name, args], sort_keys=True, ensure_ascii=False)
+            ref = references.setdefault(key, len(references) + 1)
+            out.update(call_index=call_index, operation=op if isinstance(op, str) and op in OPERATIONS else "unknown", argument_ref=ref)
+        elif kind == "tool_result":
+            code = data.get("error_code")
+            out.update(call_index=call_index, ok=bool(data["ok"]),
+                       error_code=code if code in ERROR_CODES or code is None else "OTHER",
+                       duration_ms=int(data["duration_ms"]))
+        elif kind == "context_compaction":
+            out["removed_messages"] = int(data["removed_messages"])
+        elif kind not in TERMINALS:
+            raise ValueError("unsupported trace event")
+        events.append(out)
+    return events
+
+
 def export_shard(root: Path, shard: int, count: int, weights: str) -> dict:
     configs = {arm: read_json(root / arm / 'run_config.json') for arm in ARMS}
     assert configs['freehand'].pop('harness') == 'freehand'
@@ -35,7 +78,8 @@ def export_shard(root: Path, shard: int, count: int, weights: str) -> dict:
         arms[arm] = [dict(task_hash=hashlib.sha256(row['task_id'].encode()).hexdigest(),
                           context_compactions=sum(e['kind'] == 'context_compaction' for e in row['trace']),
                           removed_context_messages=sum(e['data']['removed_messages'] for e in row['trace'] if e['kind'] == 'context_compaction'),
-                          **{key: row[key] for key in METRICS}) for row in rows]
+                          **{key: row[key] for key in METRICS},
+                          **({"events": safe_events(row["trace"])} if config.get("trace_timing") else {})) for row in rows]
     return {'shard': shard, 'count': count, 'weights_sha': weights, 'config': config, 'arms': arms}
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 import tempfile
 
@@ -35,6 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", required=True)
     parser.add_argument("--thinking", action="store_true")
     parser.add_argument("--harness", choices=HARNESS_MODES, default="baseline")
+    parser.add_argument("--trace-timing", action="store_true")
+    parser.add_argument("--adapter-sha", type=str)
     return parser
 
 
@@ -72,6 +75,9 @@ def preflight_eval_tools(workspace: str | Path) -> dict:
 def main() -> int:
     args = build_parser().parse_args()
 
+    if args.adapter_sha and not re.fullmatch(r"[0-9a-f]{64}", args.adapter_sha):
+        raise SystemExit("invalid adapter SHA256")
+
     with tempfile.TemporaryDirectory(prefix="small-agent-shard-preflight-") as workspace:
         tool_preflight = preflight_eval_tools(workspace)
 
@@ -88,12 +94,13 @@ def main() -> int:
     tool_names = tool_preflight["tool_names"]
 
     def factory() -> AgentRuntime:
-        return AgentRuntime(build_model(args), default_tools(), max_steps=12, harness=args.harness)
+        return AgentRuntime(build_model(args), default_tools(), max_steps=12, harness=args.harness, trace_timing=args.trace_timing)
 
     run_config = {
         "backend": args.backend,
         "model": args.model,
-        "adapter": None,
+        "adapter": args.adapter_sha,
+        **({"trace_timing": True} if args.trace_timing else {}),
         "max_steps": 12,
         "max_new_tokens": 512,
         "thinking": args.thinking,
